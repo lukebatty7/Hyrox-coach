@@ -1,0 +1,10 @@
+{
+  "name": "@hyrox-coach/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Runna-style PoC: one self-contained HTML page that bundles the engine and talks to COROS through Claude's connector.",
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "hyrox-coach",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Runna-style Hyrox training planner built on Elite 15 training principles, with COROS sync and send-to-watch.",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "tsc -b packages/engine packages/coros packages/intervals packages/mcp-server && npm run build -w apps/web",
+    "typecheck": "tsc -b packages/engine packages/coros packages/intervals packages/mcp-server",
+    "test": "vitest run",
+    "web": "npm run build -w apps/web",
+    "mcp": "node packages/mcp-server/dist/index.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.0"
+  }
+}

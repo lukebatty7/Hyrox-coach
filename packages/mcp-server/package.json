@@ -1,0 +1,17 @@
+{
+  "name": "@hyrox-coach/mcp-server",
+  "version": "0.1.0",
+  "description": "Hyrox Coach as an MCP server: Claude (with the COROS connector) becomes the coach that reads your data and sends sessions to your watch.",
+  "type": "module",
+  "bin": {
+    "hyrox-coach-mcp": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "dependencies": {
+    "@hyrox-coach/coros": "0.1.0",
+    "@hyrox-coach/engine": "0.1.0",
+    "@hyrox-coach/intervals": "0.1.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0 || ^4.0.0"
+  }
+}

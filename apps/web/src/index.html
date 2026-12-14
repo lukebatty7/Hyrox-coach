@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0B0C0F">
+<title>Hyrox Coach</title>
+<meta name="claude:search" content="A Runna-style Hyrox training planner for phones. You pick a race, rate your eight stations and set training days, and it builds a periodised block of threshold runs, compromised running, strength and race simulations. Dark sporty app with Today, Plan, Progress and Setup tabs, readiness from COROS and a button to send runs to a COROS watch. Also a fitness race coach, hybrid training plan or workout scheduler.">
+<style>/*__CSS__*/</style>
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand"><span class="mark"></span>HYROX<b>COACH</b></div>
+    <div id="sync" class="sync-chip" aria-live="polite"></div>
+  </header>
+  <main id="view" tabindex="-1"><div class="loading">Loading your plan…</div></main>
+  <nav class="tabs" id="tabs" aria-label="Sections">
+    <button data-tab="today" class="on"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg>Today</button>
+    <button data-tab="plan"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/></svg>Plan</button>
+    <button data-tab="stats"><svg viewBox="0 0 24 24"><path d="M5 19V11M12 19V5M19 19v-6"/></svg>Progress</button>
+    <button data-tab="profile"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c1.2-3.6 4-5 7-5s5.8 1.4 7 5"/></svg>Setup</button>
+  </nav>
+  <div id="sheet" class="sheet" hidden></div>
+  <div id="toast" class="toast" hidden></div>
+</div>
+<script>/*__JS__*/</script>
+</body>
+</html>
