@@ -11,8 +11,12 @@ export const ROXZONE_SEC = 420;
  * It's a planning number, not a prediction: refine it with a real sim.
  */
 export function estimateFinish(p: AthleteProfile, z: Zones): FinishEstimate {
-  const runPaceSec = Math.round(mid(z.race) * 1.02);
-  const runSec = runPaceSec * 8;
+  // With measured post-station penalties for most stations, use them instead of a flat 2% drift.
+  const measured = STATIONS.slice(0, 7).filter((s) => p.compromiseSec?.[s.id] !== undefined);
+  const useMeasured = measured.length >= 4;
+  const runPaceSec = Math.round(mid(z.race) * (useMeasured ? 1 : 1.02));
+  const penalty = useMeasured ? STATIONS.slice(0, 7).reduce((a, s) => a + Math.max(0, p.compromiseSec?.[s.id] ?? 0), 0) : 0;
+  const runSec = runPaceSec * 8 + Math.round(penalty);
   const stations = STATIONS.map((s) => ({ id: s.id, name: s.name, sec: Math.round(stationTimeSec(p, s.id)) }));
   const stationSec = stations.reduce((a, s) => a + s.sec, 0);
   const totalSec = runSec + stationSec + ROXZONE_SEC;

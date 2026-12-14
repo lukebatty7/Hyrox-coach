@@ -10,6 +10,10 @@ export interface Signals {
   recoveryPct?: number;
   /** Key sessions missed in the last 7 days */
   missedKey?: number;
+  /** Mornings (of the last 5) with sleep HRV below the COROS normal range */
+  hrvBelowDays?: number;
+  /** Resting HR, last 3 days vs baseline (bpm) */
+  rhrDelta?: number;
 }
 
 export interface Readiness {
@@ -27,6 +31,14 @@ export function readiness(s: Signals): Readiness {
   if (r !== undefined && r > 1.5) {
     return { status: "back-off", headline: `Load ratio ${r.toFixed(2)}: back off`,
       detail: "Short-term load is well above what you're adapted to. Swap today's key session for 30–40 min easy and keep the next 48 h easy." };
+  }
+  if ((s.hrvBelowDays ?? 0) >= 3) {
+    return { status: "back-off", headline: `HRV low ${s.hrvBelowDays} of 5 mornings`,
+      detail: "Your nervous system isn't bouncing back. Swap today's key session for easy aerobic work until HRV is back in range." };
+  }
+  if (s.rhrDelta !== undefined && s.rhrDelta >= 5) {
+    return { status: "caution", headline: `Resting HR +${s.rhrDelta} bpm`,
+      detail: "Often the first sign of illness or accumulated fatigue. Keep intensity controlled today." };
   }
   if (s.recoveryPct !== undefined && s.recoveryPct < 50) {
     return { status: "caution", headline: `Recovery ${s.recoveryPct}%`,

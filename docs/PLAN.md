@@ -61,12 +61,19 @@ Session ids are stable (`w7-d3-compromised`), so progress survives a re-pace. A 
 - [x] intervals.icu bridge (optional)
 - [x] Runna-style artifact: setup, today, plan, progress, send-to-watch
 
-### v0.2 Coach loop
-- Weekly review: auto-repeat a week after 2 missed key sessions; trim 15% after a load spike.
-- Log sim splits (per station) → update ratings and the finish estimate from real data.
+### v0.2 Coach loop ([ADAPTATION](ADAPTATION.md))
+- [x] Score every key session from COROS laps: reps vs target, station times, run after each station
+- [x] Pace insights (Runna-style, threshold work only, HR-guarded, indoor down-weighted, evidence resets on change)
+- [x] Progression gating: repeat a level that didn't land, or a missed key session
+- [x] Reactive deloads: pull forward on load / HRV / resting HR / slow key sessions; credit de-facto easy weeks
+- [x] Station re-rating and per-station compromise from real splits → rotation and finish estimate
+- [x] Readiness uses HRV and resting HR; aerobic efficiency trend
+- [x] Insights card with apply / not now / undo; MCP `score_workout`, `review`, `apply_suggestion`
+
+### v0.2.x
 - Pull HR zones and LTHR from COROS so HR-based steps use the athlete's own zones.
 - Move a session to another day, with the R2/R5 rules checked live.
-- Lap-level analysis of compromised sessions (`queryActivityLapData`): did 1 km splits hold after stations?
+- Strength double progression from COROS strength-mode laps.
 
 ### v0.3 Strength on the watch
 - Apply for the COROS Partner API (strength workouts and plans are in scope there), or evaluate Terra's Planned Workouts API.
@@ -90,7 +97,7 @@ Session ids are stable (`w7-d3-compromised`), so progress survives a re-pace. A 
 | COROS MCP can't delete/move | Never push twice (stored + calendar check); push a week at a time, not the whole block |
 | Text response format changes | Tolerant regex parsers + real fixtures in CI |
 | Direct OAuth for third-party apps unconfirmed | Claude connector path works today; direct client is optional |
-| Benchmarks/estimates are generic | Labelled as planning numbers; replaced by sim data in v0.2 |
+| Benchmarks/estimates are generic | Labelled as planning numbers; replaced by measured station splits (v0.2) |
 | Over-reaching while ramping | Starts at current km/week; readiness rules key off COROS load ratio |
 
 ## 5. Running it

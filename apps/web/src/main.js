@@ -56,10 +56,13 @@ const PRINCIPLES = [
 
 /* ================================================================== state */
 const S = {
-  loaded: false, loadError: null, profile: null, done: {}, pushed: {},
+  loaded: false, loadError: null, profile: null, done: {}, pushed: {}, adjustments: {}, insights: { dismissed: [], history: [] },
   tab: "today", sheet: null, expanded: new Set(), confirm: null, sending: false, draft: null, resetArm: false, showMethod: false,
 };
-const coros = { mcp: null, status: "idle", error: null, fitness: null, load: [], recovery: null, activities: [], at: null };
+const coros = {
+  mcp: null, status: "idle", error: null, fitness: null, load: [], recovery: null, activities: [], hrv: [], rhr: [], at: null,
+  scores: [], scoredKey: null, scoring: false, lapCache: new Map(),
+};
 
 /* ================================================================ storage */
 const store = {
@@ -89,14 +92,15 @@ const store = {
   },
 };
 const saveProgress = () => store.save("progress", { done: S.done, pushed: S.pushed });
+const saveAdjust = () => Promise.all([store.save("profile", S.profile), store.save("adjustments", S.adjustments), store.save("insights", S.insights)]);
 
 /* =================================================================== plan */
 let planCache = { key: null, plan: null, err: null };
 function getPlan() {
   if (!S.profile) return null;
-  const key = JSON.stringify(S.profile);
+  const key = JSON.stringify([S.profile, S.adjustments]);
   if (planCache.key !== key) {
-    try { planCache = { key, plan: E.generatePlan(S.profile), err: null }; }
+    try { planCache = { key, plan: E.generatePlan(S.profile, S.adjustments), err: null }; }
     catch (e) { planCache = { key, plan: null, err: e.message }; }
   }
   return planCache.plan;
@@ -115,6 +119,8 @@ function readCalls() {
     ["queryTrainingLoadAssessment", { days: 28 }, (x) => { coros.load = C.parseTrainingLoad(x); }],
     ["queryRecoveryStatus", {}, (x) => { coros.recovery = C.parseRecovery(x); }],
     ["querySportRecords", { startDate: E.toCorosDate(addDays(t, -28)), endDate: E.toCorosDate(t), limit: 60 }, (x) => { coros.activities = C.parseSportRecords(x); }],
+    ["querySleepHrv", { days: 7 }, (x) => { coros.hrv = C.parseHrv(x); }],
+    ["queryRestingHeartRate", { days: 28 }, (x) => { coros.rhr = C.parseRestingHr(x); }],
   ];
 }
 async function initCoros() {
@@ -147,6 +153,7 @@ async function refreshCoros() {
 }
 function afterSync() {
   renderChip();
+  maybeScore();
   if (S.tab === "profile") {
     const typing = document.activeElement && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName);
     if (!typing && S.draft && !S.draft.touched && !S.profile) { S.draft = defaultDraft(); render(); }
@@ -155,6 +162,83 @@ function afterSync() {
   render();
 }
 const gateway = { async call(tool, args) { const r = await coros.mcp.callTool(SERVER, tool, args); return r && "payload" in r ? r.payload : r; } };
+
+/* Lap data never changes once recorded, so watchTool's cache serves it across visits. */
+function watchOnce(tool, input) {
+  return new Promise((resolve, reject) => {
+    if (typeof coros.mcp.watchTool !== "function") { coros.mcp.callTool(SERVER, tool, input).then((r) => resolve(r && "payload" in r ? r.payload : r), reject); return; }
+    let settled = false;
+    let stop;
+    const done = (fn, v) => { if (settled) return; settled = true; try { if (typeof stop === "function") stop(); else stop?.unsubscribe?.(); } catch { /* ignore */ } fn(v); };
+    try {
+      stop = coros.mcp.watchTool(SERVER, tool, input, (ev) => {
+        if (ev && ev.type === "data") done(resolve, ev.result && "payload" in ev.result ? ev.result.payload : ev.result);
+        else if (ev && ev.type === "error") done(reject, ev.error);
+      });
+    } catch (e) { done(reject, e); }
+  });
+}
+const lapGateway = { call: (tool, args) => watchOnce(tool, args) };
+
+async function maybeScore() {
+  const plan = getPlan();
+  if (!plan || !coros.mcp || coros.scoring || !coros.activities.length) return;
+  const key = JSON.stringify([planCache.key, coros.activities.map((a) => a.labelId)]);
+  if (key === coros.scoredKey) return;
+  coros.scoring = true;
+  try {
+    coros.scores = await C.scoreRecent(lapGateway, plan, coros.activities, todayISO(), coros.lapCache, 56);
+    coros.scoredKey = key;
+  } catch (e) { console.warn("scoring", e); }
+  coros.scoring = false;
+  if (S.tab !== "profile") render();
+  renderSheet();
+}
+
+function doneSet(plan, m) { return new Set([...Object.keys(S.done), ...m.keys()]); }
+function getReview(plan, m) {
+  const t = todayISO();
+  const r = E.review({ plan, today: t, scores: coros.scores, done: doneSet(plan, m), load: coros.load, hrv: coros.hrv, rhr: coros.rhr });
+  // COROS's own estimate: only prompt when it has moved since we last saw it, so it
+  // doesn't fight a pace change you accepted from your sessions.
+  const T = coros.fitness && coros.fitness.thresholdPaceSec;
+  const seen = plan.profile.corosThresholdSeen ?? plan.profile.thresholdPaceSec;
+  if (T && Math.abs(T - seen) >= 3 && Math.abs(T - plan.profile.thresholdPaceSec) >= 3 && !r.suggestions.some((x) => x.kind === "pace")) {
+    r.suggestions.unshift({
+      id: `coros-threshold:${T}`, kind: "pace", title: `COROS threshold moved to ${fmtPace(T)}/km`,
+      detail: `Your plan uses ${fmtPace(plan.profile.thresholdPaceSec)}/km. Re-pace the remaining sessions to match COROS?`,
+      evidence: [`COROS fitness assessment: ${fmtPace(seen)} → ${fmtPace(T)}/km`], patch: { profile: { thresholdPaceSec: T, pacesSetOn: t, corosThresholdSeen: T } },
+    });
+  }
+  r.visible = r.suggestions.filter((x) => !S.insights.dismissed.includes(x.id));
+  return r;
+}
+function applySuggestion(sg) {
+  const before = { profile: S.profile, adjustments: S.adjustments };
+  const corosT = coros.fitness?.thresholdPaceSec;
+  const patch = sg.kind === "pace" && corosT && !sg.patch.profile?.corosThresholdSeen
+    ? { ...sg.patch, profile: { ...sg.patch.profile, corosThresholdSeen: corosT } } : sg.patch;
+  const next = E.applyPatch(S.profile, S.adjustments, patch);
+  S.profile = next.profile; S.adjustments = next.adjustments;
+  S.insights = { ...S.insights, history: [{ id: sg.id, title: sg.title, at: todayISO(), before }, ...S.insights.history].slice(0, 10) };
+  saveAdjust();
+  toast(`${sg.title}: applied. Undo from Setup.`, 4000);
+  render();
+}
+function dismissSuggestion(sg) {
+  S.insights = { ...S.insights, dismissed: [...S.insights.dismissed, sg.id].slice(-100) };
+  store.save("insights", S.insights);
+  render();
+}
+function undoLast() {
+  const [last, ...rest] = S.insights.history;
+  if (!last) return;
+  S.profile = last.before.profile; S.adjustments = last.before.adjustments || {};
+  S.insights = { ...S.insights, history: rest, dismissed: S.insights.dismissed.filter((d) => d !== last.id) };
+  saveAdjust();
+  toast(`Undid: ${last.title}`);
+  render();
+}
 
 async function sendSessions(list) {
   S.sending = true; S.confirm = null; render(); renderSheet();
@@ -262,16 +346,9 @@ function viewToday(plan) {
     h("div", { class: "progress", "aria-label": "Plan progress" },
       plan.weeks.map((w) => h("span", { style: `flex:1;background:${PHASE[w.phase][1]};opacity:${w.index < wk.index ? 1 : w.index === wk.index ? 0.85 : 0.22};margin-right:1px` })))));
 
-  // re-pace prompt
-  const T = coros.fitness && coros.fitness.thresholdPaceSec;
-  if (T && E.shouldRepace(p, T)) {
-    out.push(h("div", { class: "card banner", style: "margin-top:14px" },
-      h("b", {}, `COROS threshold is now ${fmtPace(T)}/km`),
-      h("p", { class: "mu small" }, `Your plan uses ${fmtPace(p.thresholdPaceSec)}/km. Re-pace the remaining sessions? Workouts already on your watch keep their old targets.`),
-      h("div", { class: "btn-row" }, h("button", { class: "btn small", onclick: () => { S.profile = { ...p, thresholdPaceSec: T }; store.save("profile", S.profile); toast("Plan re-paced"); render(); } }, "Re-pace plan"))));
-  }
-
-  out.push(h("h2", {}, "Readiness"), readinessCard(plan, m));
+  const rv = coros.mcp ? getReview(plan, m) : null;
+  out.push(h("h2", {}, "Readiness"), readinessCard(plan, m, rv));
+  if (rv) out.push(insightsBlock(rv));
 
   out.push(h("h2", {}, "Today"));
   if (todays.length) todays.forEach((s) => out.push(todayCard(s, m)));
@@ -295,7 +372,7 @@ function viewToday(plan) {
   return h("div", {}, out);
 }
 
-function readinessCard(plan, m) {
+function readinessCard(plan, m, rv) {
   if (!coros.mcp) {
     return h("div", { class: "card" },
       h("b", {}, coros.status === "busy" ? "Connecting to COROS…" : "COROS not connected"),
@@ -304,17 +381,47 @@ function readinessCard(plan, m) {
   }
   const last = coros.load[coros.load.length - 1];
   const missed = E.missedKeySessions(plan, new Set([...Object.keys(S.done), ...m.keys()]), todayISO()).length;
-  const r = E.readiness({ loadRatio: last?.ratio, loadComment: last?.comment, recoveryPct: coros.recovery?.pct, missedKey: missed });
+  const rec = rv?.recovery;
+  const r = E.readiness({ loadRatio: last?.ratio, loadComment: last?.comment, recoveryPct: coros.recovery?.pct, missedKey: missed,
+    hrvBelowDays: rec?.hrvBelowDays, rhrDelta: rec?.rhrDelta });
+  const hrv = coros.hrv[coros.hrv.length - 1];
+  const rhr = coros.rhr[coros.rhr.length - 1];
   return h("div", { class: "card" },
     h("div", { class: `ready ${r.status}` }, h("span", { class: "light" }),
       h("div", { class: "txt" }, h("b", {}, r.headline), h("p", { class: "mu small" }, r.detail))),
     coros.error ? h("p", { class: "tiny", style: "color:var(--bad)" }, coros.error) : null,
-    h("div", { class: "metrics" },
+    h("div", { class: "metrics", style: "grid-template-columns:repeat(2,1fr)" },
       metric(last?.ratio != null ? last.ratio.toFixed(2) : "–", last?.comment ? `Load · ${last.comment}` : "Load ratio"),
-      metric(coros.recovery?.pct != null ? `${coros.recovery.pct}%` : "–", "Recovery"),
-      metric(coros.fitness?.thresholdPaceSec ? fmtPace(coros.fitness.thresholdPaceSec) : "–", "Threshold /km")));
+      metric(hrv ? `${hrv.avg} ms` : "–", hrv ? `HRV · normal ${hrv.low}–${hrv.high}` : "Sleep HRV"),
+      metric(rhr ? `${rhr.bpm}` : "–", rec?.rhrDelta != null ? `Resting HR · ${rec.rhrDelta >= 0 ? "+" : ""}${rec.rhrDelta}` : "Resting HR"),
+      metric(coros.recovery?.pct != null ? `${coros.recovery.pct}%` : "–", "Recovery")));
 }
 const metric = (v, l) => h("div", { class: "metric" }, h("div", { class: "v num" }, v), h("div", { class: "l" }, l));
+
+const PACE_STATUS = { learning: ["Learning", "var(--mu)"], "on-point": ["Pace on point", "var(--ok)"], ahead: ["Ahead", "var(--acc)"], behind: ["Running hot", "var(--warn)"] };
+function insightsBlock(rv) {
+  const pi = rv.pace;
+  const [label, c] = PACE_STATUS[pi.status];
+  const out = [h("h2", {}, "Insights")];
+  const paceCard = rv.visible.some((x) => x.kind === "pace");
+  if (!paceCard) out.push(h("div", { class: "card" },
+    h("div", { class: "row between" }, h("b", {}, pi.headline), h("span", { class: "chip", style: `color:${c}` }, label)),
+    h("p", { class: "mu small" }, pi.detail),
+    pi.status === "learning" ? h("div", { class: "meter", title: "Evidence" }, h("span", { style: `width:${Math.min(100, (pi.evidence / 2) * 100)}%` })) : null,
+    coros.scoring ? h("p", { class: "hint" }, "Reading lap data…") : null));
+  for (const sg of rv.visible) out.push(suggestionCard(sg));
+  return h("div", {}, out);
+}
+function suggestionCard(sg) {
+  const icon = { pace: "⏱", "deload-forward": "↓", "deload-credit": "✓", hold: "↻", stations: "◆" }[sg.kind] || "•";
+  return h("div", { class: "card insight" },
+    h("div", { class: "row", style: "align-items:flex-start" }, h("span", { class: "ico", "aria-hidden": "true" }, icon),
+      h("div", { class: "grow" }, h("b", {}, sg.title), h("p", { class: "mu small" }, sg.detail),
+        sg.evidence.length ? h("ul", { class: "evidence" }, sg.evidence.map((e) => h("li", {}, e))) : null)),
+    h("div", { class: "btn-row" },
+      h("button", { class: "btn ghost small", onclick: () => dismissSuggestion(sg) }, "Not now"),
+      h("button", { class: "btn small", onclick: () => applySuggestion(sg) }, "Apply")));
+}
 
 function todayCard(s, m) {
   return h("button", { class: "today", style: `--kc:${KIND[s.kind][1]}`, onclick: () => openSheet(s.id) },
@@ -415,6 +522,39 @@ function viewStats(plan) {
         h("div", { class: "track" }, h("div", { class: "fill", style: `width:${(s.sec / max) * 100}%;background:${weak ? "var(--key)" : "var(--k-hyrox)"}` })));
     })));
 
+  const today = todayISO();
+  const pi = E.paceInsight(coros.scores, plan.profile, today);
+  const pc = paceChart(coros.scores, today);
+  out.push(h("h2", {}, "Pace insights"), h("div", { class: "card" },
+    h("div", { class: "row between" }, h("b", {}, pi.headline), h("span", { class: "chip", style: `color:${PACE_STATUS[pi.status][1]}` }, PACE_STATUS[pi.status][0])),
+    h("p", { class: "mu small" }, pi.detail),
+    pc || h("p", { class: "hint" }, coros.mcp ? "Each paced key session you complete from the plan lands here: above the line is quicker than target." : "Connect COROS to see how your reps compare with target."),
+    pc ? h("div", { class: "legend", style: "margin-top:6px" }, h("span", {}, h("i", { style: "background:var(--acc);border-radius:50%" }), "Outdoor"),
+      h("span", {}, h("i", { style: "border:1.5px solid var(--acc);border-radius:50%" }), "Indoor (lower weight)"),
+      h("span", {}, h("i", { style: "background:rgba(52,211,153,.25)" }), "±2% on point")) : null));
+
+  const sp = E.stationProfile(coros.scores, plan.profile, today).filter((x) => x.compromiseSec !== undefined || x.fullSec !== undefined);
+  const known = plan.profile.compromiseSec || {};
+  const impact = STATIONS.map((st) => ({ st, v: sp.find((x) => x.id === st.id)?.compromiseSec ?? known[st.id] })).filter((x) => x.v !== undefined);
+  out.push(h("h2", {}, "Station impact on your running"), h("div", { class: "card" },
+    impact.length ? [...impact].sort((a, b) => b.v - a.v).map(({ st, v }) => h("div", { class: "hbar" },
+      h("div", { class: "row between" }, h("span", {}, st.name), h("span", { class: "num mu" }, `${signed(v, 0)} s/km`)),
+      h("div", { class: "track" }, h("div", { class: "fill", style: `width:${Math.min(100, Math.max(4, (v / 30) * 100))}%;background:${v >= 10 ? "var(--key)" : "var(--k-hyrox)"}` }))))
+      : h("p", { class: "hint", style: "margin:0" }, "How much slower your next km is after each station. Measured automatically from your Hyrox sessions: press lap as each station finishes.")));
+
+  // Easy-run efficiency: leave out runs matched to key sessions (their averages include reps and recoveries).
+  const keyLabels = new Set([...matches(plan)].filter(([id]) => E.allSessions(plan).find((x) => x.id === id)?.key).map(([, a]) => a.labelId));
+  const aer = E.aerobicTrend(coros.activities.filter((a) => !keyLabels.has(a.labelId)), plan.zones);
+  const hc = hrvChart(coros.hrv);
+  if (aer || hc) {
+    out.push(h("h2", {}, "Engine"), h("div", { class: "card" },
+      aer ? h("div", { class: "row between" }, h("div", {}, h("b", {}, "Aerobic efficiency"), h("div", { class: "mu small" }, `Speed per heartbeat on ${aer.n} easy runs`)),
+        h("div", { class: "big num", style: `font-size:30px;color:${aer.changePct >= 0 ? "var(--ok)" : "var(--warn)"}` }, `${signed(aer.changePct)}%`)) : null,
+      aer ? h("p", { class: "hint" }, "Trend over 4 weeks. Rising means the same heart rate buys more pace.") : null,
+      hc ? h("div", { style: aer ? "margin-top:14px" : "" }, h("b", {}, "Sleep HRV, 7 days"), hc,
+        h("p", { class: "hint" }, "Shaded band is your COROS normal range. 3+ mornings below it pulls a deload forward.")) : null));
+  }
+
   out.push(h("h2", {}, "Weekly running"), h("div", { class: "card" }, volumeChart(plan),
     h("div", { class: "legend", style: "margin-top:8px" }, Object.entries(PHASE).map(([, [l, c]]) => h("span", {}, h("i", { style: `background:${c}` }), l)),
       h("span", {}, h("i", { style: "background:var(--tx);border-radius:50%" }), "COROS actual"))));
@@ -449,6 +589,52 @@ function volumeChart(plan) {
     if (i % 3 === 0 || i === n - 1) svg.append(h("text", { x: i * bw + bw / 2, y: H - 4, "text-anchor": "middle" }, `W${w.index}`));
   });
   svg.append(h("text", { x: 2, y: 10 }, `${Math.round(max)} km`));
+  return svg;
+}
+
+function paceChart(scores, today) {
+  const pts = scores.filter((x) => x.kind === "threshold" && x.ratio !== undefined && daysBetween(x.date, today) <= 56).sort((a, b) => a.date.localeCompare(b.date));
+  if (!pts.length) return null;
+  const W = 340, H = 140, L = 30, B = 18, lim = 8;
+  const t0 = addDays(today, -56);
+  const x = (d) => L + (daysBetween(t0, d) / 56) * (W - L - 8);
+  const y = (v) => 8 + ((lim - Math.max(-lim, Math.min(lim, v))) / (2 * lim)) * (H - B - 8);
+  const svg = h("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Rep pace versus target per session" });
+  svg.append(h("rect", { x: L, y: y(2), width: W - L - 8, height: y(-2) - y(2), fill: "rgba(52,211,153,.16)" }));
+  for (const v of [lim, 0, -lim]) {
+    svg.append(h("line", { x1: L, x2: W - 8, y1: y(v), y2: y(v), stroke: "rgba(255,255,255,.08)", "stroke-dasharray": v ? "3 3" : "" }));
+    svg.append(h("text", { x: 2, y: y(v) + 3 }, v ? `${v > 0 ? "+" : "−"}${Math.abs(v)}%` : "0"));
+  }
+  for (const s of pts) {
+    const v = (1 - s.ratio) * 100;
+    const r = 3 + s.weight * 3;
+    svg.append(s.indoor
+      ? h("circle", { cx: x(s.date), cy: y(v), r, fill: "none", stroke: "#d7ff3a", "stroke-width": 1.5 })
+      : h("circle", { cx: x(s.date), cy: y(v), r, fill: "#d7ff3a" }));
+  }
+  svg.append(h("text", { x: L, y: H - 4 }, "8 weeks ago"));
+  svg.append(h("text", { x: W - 8, y: H - 4, "text-anchor": "end" }, "today"));
+  svg.append(h("text", { x: W - 8, y: 12, "text-anchor": "end" }, "quicker ↑"));
+  return svg;
+}
+
+function hrvChart(hrv) {
+  if (hrv.length < 2) return null;
+  const W = 340, H = 110, L = 26, B = 18;
+  const last = hrv[hrv.length - 1];
+  const vals = hrv.flatMap((d) => [d.avg, d.low, d.high]);
+  const lo = Math.min(...vals) - 5, hi = Math.max(...vals) + 5;
+  const y = (v) => 6 + ((hi - v) / (hi - lo)) * (H - B - 6);
+  const bw = (W - L - 6) / hrv.length;
+  const svg = h("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Sleep HRV versus normal range" });
+  svg.append(h("rect", { x: L, y: y(last.high), width: W - L - 6, height: y(last.low) - y(last.high), fill: "rgba(52,211,153,.14)" }));
+  svg.append(h("line", { x1: L, x2: W - 6, y1: y(last.baseline), y2: y(last.baseline), stroke: "rgba(255,255,255,.25)", "stroke-dasharray": "3 3" }));
+  hrv.forEach((d, i) => {
+    const below = d.avg < d.low;
+    svg.append(h("rect", { x: L + i * bw + bw * 0.25, y: y(d.avg), width: bw * 0.5, height: H - B - y(d.avg), rx: 2, fill: below ? "#fbbf24" : "#d7ff3a", opacity: 0.9 }));
+    svg.append(h("text", { x: L + i * bw + bw / 2, y: H - 4, "text-anchor": "middle" }, fmtDate(d.date, { weekday: "narrow" })));
+  });
+  svg.append(h("text", { x: 2, y: y(last.baseline) + 3 }, `${last.baseline}`));
   return svg;
 }
 
@@ -553,6 +739,16 @@ function viewSetup() {
 
   out.push(h("p", { class: "hint", style: "text-align:center;margin-top:14px" },
     store.mode === "account" ? "Saved privately to your Claude account." : "Saved on this device only."));
+  if (S.profile && (S.insights.history.length || Object.values(S.adjustments).some((v) => v && v.length))) {
+    const a = S.adjustments;
+    out.push(h("h2", {}, "Changes from insights"), h("div", { class: "card" },
+      a.forceDeload?.length ? h("p", { class: "small" }, `Deload pulled forward: week ${a.forceDeload.join(", ")}`) : null,
+      a.creditDeload?.length ? h("p", { class: "small" }, `Counted as deload: week ${a.creditDeload.join(", ")}`) : null,
+      a.hold?.length ? h("p", { class: "small" }, `Held progression: ${a.hold.map((x) => `wk ${x.week} ${x.kind === "threshold" ? "threshold" : "Hyrox"}`).join(", ")}`) : null,
+      S.insights.history.length ? h("div", { class: "row between", style: "margin-top:8px" },
+        h("span", { class: "small mu" }, `Last: ${S.insights.history[0].title}`),
+        h("button", { class: "btn ghost small", onclick: undoLast }, "Undo")) : null));
+  }
   if (S.profile) {
     out.push(h("div", { style: "margin-top:18px" }, S.resetArm
       ? h("div", { class: "confirm" }, h("b", {}, "Delete your plan and progress?"), h("p", { class: "hint" }, "Workouts already on COROS stay there."),
@@ -572,15 +768,45 @@ function buildPlan(T) {
     stationRatings: d.stationRatings, equipment: d.equipment, startDate: S.profile ? S.profile.startDate : startDate,
   };
   try { E.generatePlan(profile); } catch (e) { toast(e.message); return; }
+  if (!S.profile || S.profile.raceDate !== profile.raceDate || S.profile.startDate !== profile.startDate || S.profile.daysPerWeek !== profile.daysPerWeek) {
+    S.adjustments = {}; store.save("adjustments", S.adjustments);
+  }
+  if (S.profile?.compromiseSec) profile.compromiseSec = S.profile.compromiseSec;
+  profile.pacesSetOn = S.profile && S.profile.thresholdPaceSec === T ? S.profile.pacesSetOn : todayISO();
+  profile.corosThresholdSeen = coros.fitness?.thresholdPaceSec ?? S.profile?.corosThresholdSeen;
   S.profile = profile; S.draft = null; S.tab = "today"; S.expanded.clear(); S.expandedInit = false;
   store.save("profile", profile);
   toast("Plan built. Let's go.");
   render(); window.scrollTo(0, 0);
 }
 async function resetAll() {
-  S.profile = null; S.done = {}; S.pushed = {}; S.draft = null; S.resetArm = false;
-  await Promise.all([store.save("profile", null), saveProgress()]);
+  S.profile = null; S.done = {}; S.pushed = {}; S.draft = null; S.resetArm = false; S.adjustments = {}; S.insights = { dismissed: [], history: [] };
+  await Promise.all([store.save("profile", null), saveProgress(), store.save("adjustments", {}), store.save("insights", S.insights)]);
   render();
+}
+
+/* -------------------------------------------------------------- results */
+const signed = (x, d = 1) => `${x >= 0 ? "+" : "−"}${Math.abs(Math.round(x * 10 ** d) / 10 ** d)}`;
+function resultBlock(s) {
+  const sc = coros.scores.find((x) => x.sessionId === s.id);
+  if (!sc) return null;
+  const [decLabel, decColor] = { progress: ["Progress", "var(--ok)"], repeat: ["Repeat level", "var(--warn)"], ease: ["Ease back", "var(--bad)"] }[sc.decision];
+  const paceColor = (r) => (r.onTarget ? "var(--ok)" : r.success ? "var(--acc)" : "var(--warn)");
+  return h("div", { class: "card result", style: "margin-top:12px" },
+    h("div", { class: "row between" }, h("b", {}, "How it went"), h("span", { class: "chip", style: `color:${decColor}` }, decLabel)),
+    h("p", { class: "mu small" }, `${Math.round(sc.successRate * 100)}% of reps on target or faster${sc.ratio ? ` · median ${Math.abs(Math.round((1 - sc.ratio) * 1000) / 10)}% ${sc.ratio <= 1 ? "quicker" : "slower"} than target` : ""}`),
+    sc.distanceMismatch ? h("div", { class: "note" }, `Indoor: reps logged ${signed((sc.distanceScale - 1) * 100)}% off the planned distance, so pace is uncertain. Counts for a quarter in pace insights.`)
+      : sc.indoor ? h("p", { class: "hint" }, "Indoor run: counts for half in pace insights.") : null,
+    sc.reps.length ? h("div", { class: "reps" }, sc.reps.map((r) => h("div", { class: "step" },
+      h("span", {}, r.label.replace(/ @.*/, ""), h("span", { class: "mu tiny" }, ` · target ${fmtPace(r.target.min)}–${fmtPace(r.target.max)}`)),
+      h("span", { class: "row", style: "gap:6px" }, r.hr ? h("span", { class: "mu tiny" }, `${r.hr} bpm`) : null,
+        h("span", { class: "pill", style: `color:${paceColor(r)}` }, fmtPace(r.paceSec)))))) : null,
+    sc.stations.length ? h("div", { style: "margin-top:8px" }, h("div", { class: "eyebrow", style: "margin:6px 0" }, "Stations"),
+      sc.stations.map((st, i) => {
+        const c = sc.compromise.find((x, j) => x.station === st.station && j === i);
+        return h("div", { class: "step" }, h("span", {}, E.STATION_BY_ID[st.station].name, h("span", { class: "mu tiny" }, ` · ${fmtDuration(st.sec)}`)),
+          c ? h("span", { class: "pill", style: `color:${c.deltaSec > 8 ? "var(--warn)" : "var(--ok)"}` }, `next km ${signed(c.deltaSec, 0)} s`) : null);
+      })) : null);
 }
 
 /* ---------------------------------------------------------------- sheet */
@@ -625,6 +851,7 @@ function renderSheet() {
     h("div", { class: "metrics" }, metric(`${s.estMinutes}′`, "Duration"), metric(s.runKm ? `${s.runKm} km` : "–", "Running"), metric(s.rpe.split(",")[0], "Effort")),
     h("p", { style: "margin-top:14px" }, s.purpose),
     blocks,
+    resultBlock(s),
     h("div", { class: "why" }, h("b", { style: "color:var(--tx)" }, "Why this session · "), s.why),
     act ? h("div", { class: "note", style: "margin-top:12px;background:color-mix(in srgb,var(--ok) 10%,var(--s2))" },
       h("b", {}, "Done on COROS: "), `${act.sportName}${act.distanceKm ? `, ${act.distanceKm} km` : ""}${act.durationSec ? ` in ${fmtDuration(act.durationSec)}` : ""}${act.avgHr ? `, avg HR ${act.avgHr}` : ""}`) : null,
@@ -643,13 +870,17 @@ async function boot() {
   initCoros();
   await store.init();
   try {
-    const [profile, progress] = await Promise.all([store.load("profile"), store.load("progress")]);
+    const [profile, progress, adjustments, insights] = await Promise.all([
+      store.load("profile"), store.load("progress"), store.load("adjustments"), store.load("insights")]);
     S.profile = profile || null;
+    S.adjustments = adjustments || {};
+    S.insights = { dismissed: insights?.dismissed || [], history: insights?.history || [] };
     S.done = progress?.done || {};
     S.pushed = progress?.pushed || {};
   } catch (e) { S.loadError = errText(e); }
   S.loaded = true;
   if (!S.profile) S.tab = "profile";
   render();
+  maybeScore();
 }
 boot();

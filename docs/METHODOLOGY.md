@@ -62,7 +62,7 @@ Doses are a fraction of race volume, rounded to race-legal steps (12.5 m sled la
 
 ## 6. Adaptation (the Runna bit)
 
-From COROS each day:
+Full detail in [ADAPTATION](ADAPTATION.md): lap scoring, pace insights, progression gating, reactive deloads, station re-rating. In short, from COROS each day:
 
 - **Load ratio** (short-/long-term): >1.5 back off, 1.3–1.5 hold, <0.8 ramp up without chasing missed sessions. The bands follow common acute:chronic workload guidance.
 - **Recovery %** <50 → do key sessions at the slow end of the range or move them.

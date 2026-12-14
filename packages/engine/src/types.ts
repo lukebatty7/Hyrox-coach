@@ -69,6 +69,28 @@ export interface AthleteProfile {
   startDate: string;
   /** Day of the long run, Saturday (5) or Sunday (6). */
   longRunDay?: 5 | 6;
+  /**
+   * Measured from compromised sessions: how much slower (s/km) the run after
+   * each station is than the run before it. Overrides ratings for rotation and
+   * feeds the finish estimate.
+   */
+  compromiseSec?: Partial<Record<StationId, number>>;
+  /** Date paces were last changed. Pace insights only use sessions after it. */
+  pacesSetOn?: string;
+  /** COROS's own threshold estimate when we last looked: prompts only fire when COROS moves. */
+  corosThresholdSeen?: number;
+}
+
+export type KeyKind = "threshold" | "compromised";
+
+/** Changes the athlete accepted from insights. Week numbers are 1-based. */
+export interface Adjustments {
+  /** Weeks forced to be a deload (pulled forward by fatigue signals). */
+  forceDeload?: number[];
+  /** Weeks counted as a deload for the 3:1 rhythm (a de-facto easy week). */
+  creditDeload?: number[];
+  /** Hold progression: that week's key session repeats the previous level. */
+  hold?: { week: number; kind: KeyKind }[];
 }
 
 export type StepKind =
@@ -162,5 +184,6 @@ export interface Plan {
   phases: PhaseSpan[];
   weeks: Week[];
   estimate: FinishEstimate;
+  adjustments: Adjustments;
   engineVersion: string;
 }

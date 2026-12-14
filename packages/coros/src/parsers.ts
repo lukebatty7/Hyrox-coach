@@ -1,4 +1,4 @@
-import { parsePace, type ActivityLite } from "@hyrox-coach/engine";
+import { parsePace, type ActivityLite, type HrvDay, type LapLite, type RhrDay } from "@hyrox-coach/engine";
 
 /**
  * The COROS MCP tools return human-readable text, not JSON. These parsers
@@ -100,7 +100,7 @@ export function parseSportRecords(raw: unknown): CorosActivity[] {
     const dist = /Distance:\s*([\d.]+)\s*km/.exec(body);
     const pace = /Average Pace:\s*([\d:]+)\s*\/km/.exec(body);
     const hr = /Avg HR:\s*(\d+)/.exec(body);
-    const label = /LabelId:\s*(\d+)/.exec(body);
+    const label = /LabelId:\s*(\w+)/.exec(body);
     const name = /Location:\s*(.+)/.exec(body);
     out.push({
       date: m[2],
@@ -121,4 +121,48 @@ export function parseSportRecords(raw: unknown): CorosActivity[] {
 export function weeklyRunKm(acts: CorosActivity[], weeks = 4): number {
   const km = acts.filter((a) => a.sportType >= 100 && a.sportType <= 103).reduce((s, a) => s + (a.distanceKm ?? 0), 0);
   return Math.round((km / weeks) * 10) / 10;
+}
+
+/* ------------------------------------------------------ v0.2: laps, HRV, RHR */
+
+function toObject(raw: unknown): Record<string, unknown> | undefined {
+  let o: unknown = raw;
+  for (let i = 0; i < 3 && typeof o === "string"; i++) { try { o = JSON.parse(o); } catch { return undefined; } }
+  if (o && typeof o === "object" && Array.isArray((o as { content?: unknown }).content)) return toObject(extractText(o));
+  return o && typeof o === "object" ? (o as Record<string, unknown>) : undefined;
+}
+
+interface RawLap { distance?: number; time?: number; avgHr?: number }
+interface RawGroup { type: number; laps?: RawLap[] }
+
+/**
+ * queryActivityLapData returns JSON (unlike the other tools). Lap group type 2
+ * holds one lap per structured-workout step, which is what we score against.
+ * Distances are in centimetres. Returns [] when the activity wasn't a
+ * structured workout.
+ */
+export function parseLaps(raw: unknown): LapLite[] {
+  const o = toObject(raw);
+  const groups = (o?.lapGroups as RawGroup[] | undefined) ?? [];
+  const workout = groups.find((g) => g.type === 2);
+  return (workout?.laps ?? []).map((l) => ({
+    distanceM: Math.round((l.distance ?? 0) / 100 * 10) / 10,
+    durationSec: l.time ?? 0,
+    avgHr: l.avgHr || undefined,
+  }));
+}
+
+/** Official daily sleep-HRV assessment (ignores the raw time series). */
+export function parseHrv(raw: unknown): HrvDay[] {
+  const t = extractText(raw).split(/Sleep HRV Time Series/i)[0];
+  const re = /(\d{4}-\d{2}-\d{2}):\s*\n\s*HRV Avg:\s*(\d+)\s*ms[^\n]*\n\s*Normal Range:\s*(\d+)\s*-\s*(\d+)\s*ms\s*\n\s*Baseline:\s*(\d+)/g;
+  return [...t.matchAll(re)]
+    .map((m) => ({ date: m[1], avg: Number(m[2]), low: Number(m[3]), high: Number(m[4]), baseline: Number(m[5]) }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export function parseRestingHr(raw: unknown): RhrDay[] {
+  return [...extractText(raw).matchAll(/(\d{4}-\d{2}-\d{2}):\s*(\d+)\s*bpm/g)]
+    .map((m) => ({ date: m[1], bpm: Number(m[2]) }))
+    .sort((a, b) => a.date.localeCompare(b.date));
 }

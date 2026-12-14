@@ -67,13 +67,14 @@ export function dose(p: AthleteProfile, id: StationId, fraction: number): Statio
 
 /**
  * Station rotation that over-weights weaknesses: every station appears once,
- * stations rated 1–2 appear twice. Ordered weakest first so the hardest work
+ * stations rated 1–2, or measured to cost ≥10 s/km on the next run, appear twice. Ordered weakest first so the hardest work
  * is done while still fresh enough to move well.
  */
 export function weaknessRotation(p: AthleteProfile): StationId[] {
   const sorted = [...STATIONS].sort(
     (a, b) => p.stationRatings[a.id] - p.stationRatings[b.id] || a.order - b.order,
   );
-  const weak = sorted.filter((s) => p.stationRatings[s.id] <= 2).map((s) => s.id);
+  const hurts = (id: StationId) => (p.compromiseSec?.[id] ?? 0) >= 10;
+  const weak = sorted.filter((s) => p.stationRatings[s.id] <= 2 || hurts(s.id)).map((s) => s.id);
   return [...weak, ...sorted.map((s) => s.id)];
 }

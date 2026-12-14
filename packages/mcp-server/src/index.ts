@@ -17,15 +17,21 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import {
-  allSessions, DOW_SHORT, fmtDuration, fmtPace, fmtRange, generatePlan, readiness, shouldRepace, weekForDate,
-  type AthleteProfile, type Plan, type Session,
+  allSessions, applyPatch, DOW_SHORT, fmtDuration, fmtPace, fmtRange, generatePlan, readiness, review, scoreWorkout,
+  shouldRepace, weekForDate,
+  type Adjustments, type AthleteProfile, type Plan, type Session, type Suggestion, type WorkoutScore,
 } from "@hyrox-coach/engine";
-import { isPushable, pushSessions, scheduledWorkoutArgs, trainingPlanArgs } from "@hyrox-coach/coros";
+import {
+  isPushable, parseHrv, parseLaps, parseRestingHr, parseTrainingLoad, pushSessions, scheduledWorkoutArgs, trainingPlanArgs,
+} from "@hyrox-coach/coros";
 import { pushToIntervals } from "@hyrox-coach/intervals";
 
 const DIR = join(homedir(), ".hyrox-coach");
 const PROFILE = join(DIR, "profile.json");
 const PUSHED = join(DIR, "pushed.json");
+const ADJ = join(DIR, "adjustments.json");
+const SCORES = join(DIR, "scores.json");
+const SUGGESTIONS = join(DIR, "suggestions.json");
 const today = () => new Date().toISOString().slice(0, 10);
 
 async function loadJson<T>(path: string, fallback: T): Promise<T> {
@@ -38,7 +44,7 @@ async function saveJson(path: string, data: unknown) {
 async function plan(): Promise<Plan> {
   const p = await loadJson<AthleteProfile | null>(PROFILE, null);
   if (!p) throw new Error("No plan yet: call create_plan first.");
-  return generatePlan(p);
+  return generatePlan(p, await loadJson<Adjustments>(ADJ, {}));
 }
 const text = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
 const json = (o: unknown) => text(JSON.stringify(o, null, 2));
@@ -62,7 +68,9 @@ const server = new McpServer(
     instructions:
       "Hyrox training planner. Typical loop: read the athlete's COROS fitness (COROS connector) → update_fitness → get_week → " +
       "for each watch-ready session call coros_workout_payload and pass the result to the COROS connector's createScheduledWorkout. " +
-      "Strength and erg sessions are in-app only (COROS MCP cannot create them). COROS can't delete scheduled workouts, so never send the same session twice.",
+      "Strength and erg sessions are in-app only (COROS MCP cannot create them). COROS can't delete scheduled workouts, so never send the same session twice. " +
+      "Weekly adaptation: for each completed key session, call COROS queryActivityLapData and pass the raw result to score_workout; then call review with the raw " +
+      "COROS queryTrainingLoadAssessment / querySleepHrv / queryRestingHeartRate text. Show the suggestions to the athlete and only call apply_suggestion for the ones they accept.",
   },
 );
 
@@ -162,7 +170,7 @@ server.registerTool("update_fitness", {
   if (!p) return text("No plan yet.");
   const T = thresholdPace ? thresholdPace.split(":").map(Number).reduce((a, n) => a * 60 + n, 0) : undefined;
   const repace = shouldRepace(p, T);
-  const next = { ...p, ...(repace ? { thresholdPaceSec: T! } : {}), ...(weeklyRunKm ? { weeklyRunKm } : {}) };
+  const next = { ...p, ...(repace ? { thresholdPaceSec: T!, pacesSetOn: today() } : {}), ...(weeklyRunKm ? { weeklyRunKm } : {}) };
   await saveJson(PROFILE, next);
   return text(repace ? `Re-paced: threshold ${fmtPace(p.thresholdPaceSec)} → ${fmtPace(T!)}/km. Sessions already on the watch keep their old targets.` : "No re-pace needed (<3 s/km change).");
 });
@@ -182,6 +190,57 @@ server.registerTool("estimate_finish", {
   return text([`Total ~${fmtDuration(e.totalSec)} (${fmtDuration(e.rangeSec[0])}–${fmtDuration(e.rangeSec[1])})`,
     `Runs 8 × ${fmtPace(e.runPaceSec)}/km = ${fmtDuration(e.runSec)}`, `Roxzone ~${fmtDuration(e.roxzoneSec)}`,
     ...e.stations.map((s) => `${s.name}: ${fmtDuration(s.sec)}`)].join("\n"));
+});
+
+/* ------------------------------------------------------------ v0.2: adapt */
+server.registerTool("score_workout", {
+  title: "Score a completed workout",
+  description: "Score a completed key session against its targets from COROS lap data (raw queryActivityLapData result). Stores the score for review.",
+  inputSchema: { sessionId: z.string(), laps: z.string().describe("Raw JSON from COROS queryActivityLapData"), indoor: z.boolean().optional() },
+}, async ({ sessionId, laps, indoor }) => {
+  const s = allSessions(await plan()).find((x) => x.id === sessionId);
+  if (!s) return text(`No session ${sessionId}`);
+  const parsed = parseLaps(laps);
+  if (!parsed.length) return text("No structured-workout laps in that activity; it can't be scored against the plan.");
+  const sc = scoreWorkout(s, parsed, { indoor });
+  if (!sc.aligned) return text("Laps didn't line up with the planned steps (different workout?). Not stored.");
+  const all = (await loadJson<WorkoutScore[]>(SCORES, [])).filter((x) => x.sessionId !== sessionId);
+  await saveJson(SCORES, [...all, sc].slice(-60));
+  return text([`${s.title}: ${Math.round(sc.successRate * 100)}% of reps on target or faster → ${sc.decision}.`,
+    sc.ratio ? `Median rep ${Math.round((sc.ratio - 1) * 1000) / 10}% vs target${sc.indoor ? " (indoor, weight " + sc.weight + ")" : ""}.` : "",
+    sc.distanceMismatch ? `Indoor distance logged ${Math.round((sc.distanceScale! - 1) * 1000) / 10}% off the planned rep distance: treat pace with caution.` : "",
+    ...sc.compromise.map((c) => `Run after ${c.station}: ${c.deltaSec >= 0 ? "+" : ""}${Math.round(c.deltaSec)} s/km`)].filter(Boolean).join("\n"));
+});
+
+server.registerTool("review", {
+  title: "Weekly review",
+  description: "Pace insight + suggestions (pace change, pull deload forward, credit an easy week, hold progression, re-rate stations). Pass raw COROS text where available.",
+  inputSchema: { load: z.string().optional(), hrv: z.string().optional(), rhr: z.string().optional(), date: z.string().optional() },
+}, async ({ load, hrv, rhr, date }) => {
+  const p = await plan();
+  const scores = await loadJson<WorkoutScore[]>(SCORES, []);
+  const done = new Set([...(await loadJson<string[]>(PUSHED, [])).filter(() => false), ...scores.map((s) => s.sessionId)]);
+  const r = review({ plan: p, today: date ?? today(), scores, done,
+    load: load ? parseTrainingLoad(load) : [], hrv: hrv ? parseHrv(hrv) : [], rhr: rhr ? parseRestingHr(rhr) : [] });
+  await saveJson(SUGGESTIONS, r.suggestions);
+  return text([`Pace: ${r.pace.headline}. ${r.pace.detail}`,
+    r.suggestions.length ? "Suggestions:" : "No changes suggested.",
+    ...r.suggestions.map((s) => `- [${s.id}] ${s.title}: ${s.detail} (${s.evidence.join("; ")})`)].join("\n"));
+});
+
+server.registerTool("apply_suggestion", {
+  title: "Apply a suggestion",
+  description: "Apply one suggestion from the last review (only after the athlete agrees).",
+  inputSchema: { id: z.string() },
+}, async ({ id }) => {
+  const s = (await loadJson<Suggestion[]>(SUGGESTIONS, [])).find((x) => x.id === id);
+  if (!s) return text(`No suggestion ${id} in the last review.`);
+  const profile = await loadJson<AthleteProfile | null>(PROFILE, null);
+  if (!profile) return text("No plan yet.");
+  const next = applyPatch(profile, await loadJson<Adjustments>(ADJ, {}), s.patch);
+  await saveJson(PROFILE, next.profile);
+  await saveJson(ADJ, next.adjustments);
+  return text(`Applied: ${s.title}. Sessions already on the watch keep their old targets.`);
 });
 
 if (process.env.HYROX_COROS_DIRECT === "1") {

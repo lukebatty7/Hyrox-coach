@@ -196,3 +196,13 @@ svg.chart text { fill: var(--mu); font-size: 10px; font-family: var(--font); }
 .toast { position: fixed; left: 50%; bottom: calc(90px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 30;
   background: var(--tx); color: var(--bg); padding: 10px 16px; border-radius: 12px; font-weight: 650; font-size: 14px; max-width: 90vw; }
 .banner { background: color-mix(in srgb, var(--acc) 10%, var(--s1)); border: 1px solid color-mix(in srgb, var(--acc) 35%, var(--line)); }
+
+/* v0.2: insights */
+.meter { height: 5px; background: var(--s3); border-radius: 99px; overflow: hidden; margin-top: 10px; }
+.meter span { display: block; height: 100%; background: var(--mu); }
+.insight { border-color: color-mix(in srgb, var(--acc) 35%, var(--line)); }
+.insight .ico { width: 30px; height: 30px; border-radius: 10px; background: color-mix(in srgb, var(--acc) 14%, var(--s2)); color: var(--acc);
+  display: grid; place-items: center; font-weight: 800; flex: none; }
+.evidence { margin: 6px 0 0; padding-left: 16px; font-size: 12.5px; color: var(--mu); }
+.evidence li { margin: 2px 0; }
+.result .step { font-size: 13.5px; }

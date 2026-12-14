@@ -84,3 +84,47 @@ describe("pushSessions", () => {
     expect(calls.filter((c) => c === "createScheduledWorkout")).toHaveLength(week.length - 1);
   });
 });
+
+import { parseHrv, parseLaps, parseRestingHr, scoreRecent } from "../src/index.js";
+import { expandSteps, recoverySignals } from "@hyrox-coach/engine";
+import * as v2 from "./fixtures/v02.js";
+
+describe("v0.2 parsers", () => {
+  it("reads workout laps in metres from COROS JSON (string, object or MCP result)", () => {
+    const l = parseLaps(v2.laps);
+    expect(l).toHaveLength(5);
+    expect(l[2]).toEqual({ distanceM: 834.8, durationSec: 210.82, avgHr: 162 });
+    expect(parseLaps(JSON.parse(v2.laps))).toHaveLength(5);
+    expect(parseLaps({ content: [{ type: "text", text: v2.laps }] })).toHaveLength(5);
+    expect(parseLaps("No laps")).toEqual([]);
+  });
+  it("reads the HRV assessment and ignores the raw series", () => {
+    const h = parseHrv(v2.hrv);
+    expect(h.map((d) => d.date)).toEqual(["2026-12-10", "2026-12-12", "2026-12-13"]);
+    expect(h.at(-1)).toEqual({ date: "2026-12-13", avg: 66, low: 60, high: 80, baseline: 70 });
+  });
+  it("reads resting HR and spots an uptick", () => {
+    const r = parseRestingHr(v2.rhr);
+    expect(r).toHaveLength(6);
+    expect(recoverySignals([], r, []).rhrDelta).toBe(2.7); // last 3 avg 52.7 vs median 50
+  });
+});
+
+describe("scoreRecent", () => {
+  it("fetches laps for matched key runs once, then scores them", async () => {
+    const plan = generatePlan(luke);
+    const thr = plan.weeks[0].sessions.find((s) => s.kind === "threshold")!;
+    const laps = expandSteps(thr).map(({ step }) => step.distanceM
+      ? { distance: step.distanceM * 100, time: step.distanceM / 1000 * 268, avgHr: 165 }
+      : { distance: (step.durationSec ?? 60) / 380 * 100000, time: step.durationSec ?? 60, avgHr: 140 });
+    let calls = 0;
+    const gw: CorosGateway = { async call(tool) { calls++; expect(tool).toBe("queryActivityLapData"); return { lapGroups: [{ type: 2, laps }] }; } };
+    const acts = [{ date: thr.date, sportType: 100, sportName: "Outdoor Run", labelId: "L1" }];
+    const cache = new Map();
+    const s1 = await scoreRecent(gw, plan, acts, thr.date, cache);
+    const s2 = await scoreRecent(gw, plan, acts, thr.date, cache);
+    expect(calls).toBe(1);
+    expect(s1[0].decision).toBe("progress");
+    expect(s2).toHaveLength(1);
+  });
+});

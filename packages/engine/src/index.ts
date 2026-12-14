@@ -6,3 +6,4 @@ export * from "./library.js";
 export * from "./planner.js";
 export * from "./estimate.js";
 export * from "./adapt.js";
+export * from "./adaptive.js";

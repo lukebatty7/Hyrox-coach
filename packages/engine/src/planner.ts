@@ -5,9 +5,9 @@ import {
 } from "./library.js";
 import { estimateFinish } from "./estimate.js";
 import { paceZones } from "./zones.js";
-import type { AthleteProfile, Dow, PhaseId, PhaseSpan, Plan, Session, Week } from "./types.js";
+import type { Adjustments, AthleteProfile, Dow, KeyKind, PhaseId, PhaseSpan, Plan, Session, Week } from "./types.js";
 
-export const ENGINE_VERSION = "0.1.0";
+export const ENGINE_VERSION = "0.2.0";
 
 type Slot = "threshold" | "compromised" | "long" | "easy" | "strengthA" | "strengthB" | "strengthFull" | "erg";
 
@@ -47,6 +47,25 @@ export function phaseSpans(n: number): PhaseSpan[] {
   return spans;
 }
 
+/**
+ * 3:1 rhythm that reacts to adjustments: a forced deload or a credited
+ * (de-facto) easy week resets the count, so the next deload lands 4 weeks later.
+ * Never in the taper or the week before it.
+ */
+export function deloadSchedule(n: number, taperStart: number, adj: Adjustments = {}): Set<number> {
+  const forced = new Set((adj.forceDeload ?? []).map((w) => w - 1));
+  const credited = new Set((adj.creditDeload ?? []).map((w) => w - 1));
+  const out = new Set<number>();
+  let since = 0;
+  for (let w = 0; w < n; w++) {
+    const allowed = w > 0 && w < taperStart - 1;
+    const deload = allowed && (forced.has(w) || (since >= 3 && !credited.has(w)));
+    if (deload) out.add(w);
+    since = deload || credited.has(w) ? 0 : since + 1;
+  }
+  return out;
+}
+
 function templateFor(p: AthleteProfile): Partial<Record<Dow, Slot>> {
   const t = { ...TEMPLATES[p.daysPerWeek] };
   if (p.longRunDay === 5) { const sat = t[5]; t[5] = t[6]; t[6] = sat; if (!t[6]) delete t[6]; if (!t[5]) delete t[5]; }
@@ -66,7 +85,7 @@ function draftFor(slot: Slot, c: Ctx): SessionDraft {
   }
 }
 
-export function generatePlan(p: AthleteProfile): Plan {
+export function generatePlan(p: AthleteProfile, adj: Adjustments = {}): Plan {
   const start = p.startDate;
   const firstMonday = mondayOf(start);
   const raceMonday = mondayOf(p.raceDate);
@@ -78,7 +97,11 @@ export function generatePlan(p: AthleteProfile): Plan {
   const phases = phaseSpans(n);
   const phaseOf = (w: number) => phases.find((s) => w >= s.startWeek && w <= s.endWeek)!;
   const taperStart = phases.find((s) => s.id === "taper")!.startWeek;
-  const isDeload = (w: number) => w > 0 && (w + 1) % 4 === 0 && w < taperStart - 1;
+  const deloads = deloadSchedule(n, taperStart, adj);
+  const isDeload = (w: number) => deloads.has(w);
+  // Held progression: each hold of a kind inside the phase delays that kind by one step.
+  const lag = (kind: KeyKind, w: number, phaseStart: number) =>
+    (adj.hold ?? []).filter((h) => h.kind === kind && h.week - 1 > phaseStart && h.week - 1 <= w).length;
   const fullSimWeek = [n - 4, n - 5, n - 3].find((w) => w >= 0 && phaseOf(w)?.id === "specific" && !isDeload(w));
   // Low-mileage athletes start below the template and ramp to it by ~60% of the block;
   // higher-mileage athletes keep their extra volume throughout.
@@ -114,7 +137,12 @@ export function generatePlan(p: AthleteProfile): Plan {
       ];
       drafts = plan.filter(([d]) => d >= 0).map(([d, f]) => [d as Dow, f()]);
     } else {
-      drafts = (Object.entries(template) as [string, Slot][]).map(([d, slot]) => [Number(d) as Dow, draftFor(slot, ctx)]);
+      drafts = (Object.entries(template) as [string, Slot][]).map(([d, slot]) => {
+        if (slot !== "threshold" && slot !== "compromised") return [Number(d) as Dow, draftFor(slot, ctx)];
+        const idx = Math.max(0, w - span.startWeek - lag(slot, w, span.startWeek));
+        const kctx: Ctx = { ...ctx, alt: idx, prog: len > 1 ? idx / (len - 1) : 1 };
+        return [Number(d) as Dow, draftFor(slot, kctx)];
+      });
     }
 
     const sessions: Session[] = drafts
@@ -131,7 +159,9 @@ export function generatePlan(p: AthleteProfile): Plan {
       index: w + 1,
       startDate: monday,
       phase: span.id,
-      focus: ctx.deload ? "Deload: absorb the last three weeks" : w === n - 1 ? "Race week" : FOCUS[span.id],
+      focus: ctx.deload
+        ? (adj.forceDeload ?? []).includes(w + 1) ? "Deload, pulled forward: recover, then rebuild" : "Deload: absorb the last three weeks"
+        : w === n - 1 ? "Race week" : FOCUS[span.id],
       deload: ctx.deload,
       sessions,
       runKm: Math.round(sessions.reduce((a, s) => a + s.runKm, 0)),
@@ -139,7 +169,7 @@ export function generatePlan(p: AthleteProfile): Plan {
     });
   }
 
-  return { profile: p, zones: z, phases, weeks, estimate: estimateFinish(p, z), engineVersion: ENGINE_VERSION };
+  return { profile: p, zones: z, phases, weeks, estimate: estimateFinish(p, z), adjustments: adj, engineVersion: ENGINE_VERSION };
 }
 
 export function allSessions(plan: Plan): Session[] {

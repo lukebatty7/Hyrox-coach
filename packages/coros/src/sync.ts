@@ -1,7 +1,10 @@
-import { addDays, toCorosDate, type Session } from "@hyrox-coach/engine";
+import {
+  addDays, matchActivities, scoreWorkout, scoreableSessions, toCorosDate,
+  type HrvDay, type LapLite, type Plan, type RhrDay, type Session, type WorkoutScore,
+} from "@hyrox-coach/engine";
 import { scheduledWorkoutArgs } from "./mapper.js";
 import {
-  extractText, parseFitness, parseRecovery, parseSportRecords, parseTrainingLoad,
+  extractText, parseFitness, parseHrv, parseLaps, parseRecovery, parseRestingHr, parseSportRecords, parseTrainingLoad,
   type CorosActivity, type FitnessOverview, type LoadDay, type Recovery,
 } from "./parsers.js";
 
@@ -19,21 +22,27 @@ export interface CorosSnapshot {
   load: LoadDay[];
   recovery: Recovery;
   activities: CorosActivity[];
+  hrv: HrvDay[];
+  rhr: RhrDay[];
   fetchedAt: string;
 }
 
 export async function syncFromCoros(gw: CorosGateway, today: string, days = 28): Promise<CorosSnapshot> {
-  const [fitness, load, recovery, records] = await Promise.all([
+  const [fitness, load, recovery, records, hrv, rhr] = await Promise.all([
     gw.call("queryFitnessAssessmentOverview", {}),
     gw.call("queryTrainingLoadAssessment", { days }),
     gw.call("queryRecoveryStatus", {}),
     gw.call("querySportRecords", { startDate: toCorosDate(addDays(today, -days)), endDate: toCorosDate(today), limit: 60 }),
+    gw.call("querySleepHrv", { days: 7 }),
+    gw.call("queryRestingHeartRate", { days: 28 }),
   ]);
   return {
     fitness: parseFitness(fitness),
     load: parseTrainingLoad(load),
     recovery: parseRecovery(recovery),
     activities: parseSportRecords(records),
+    hrv: parseHrv(hrv),
+    rhr: parseRestingHr(rhr),
     fetchedAt: new Date().toISOString(),
   };
 }
@@ -61,4 +70,29 @@ export async function pushSessions(
     }
   }
   return results;
+}
+
+/**
+ * Fetch laps for key sessions matched to COROS activities and score them.
+ * `cache` (labelId → laps) avoids refetching: activities don't change.
+ */
+export async function scoreRecent(
+  gw: CorosGateway, plan: Plan, activities: CorosActivity[], today: string,
+  cache: Map<string, LapLite[]> = new Map(), days = 28,
+): Promise<WorkoutScore[]> {
+  const matched = matchActivities(plan, activities);
+  const out: WorkoutScore[] = [];
+  for (const s of scoreableSessions(plan, today, days)) {
+    const a = matched.get(s.id) as CorosActivity | undefined;
+    if (!a?.labelId || a.sportType < 100 || a.sportType > 103) continue;
+    let laps = cache.get(a.labelId);
+    if (!laps) {
+      laps = parseLaps(await gw.call("queryActivityLapData", { labelId: a.labelId, sportType: a.sportType }));
+      cache.set(a.labelId, laps);
+    }
+    if (!laps.length) continue;
+    const sc = scoreWorkout(s, laps, { indoor: a.sportType === 101 });
+    if (sc.aligned) out.push(sc);
+  }
+  return out;
 }
